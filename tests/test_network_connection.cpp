@@ -98,16 +98,14 @@ TEST(TestNetworkConnection,ManyStartStopCycles) {
     }
 }
 
-TEST(TestNetworkConnection,ServerCanRestartAfterAcceptError) {
+TEST(TestNetworkConnection,ServerRecoversAfterFdExhaustion) {
 #ifdef _WIN32
     // Windows 上无法通过占满 fd 制造 accept 错误（对应 WSAEMFILE 不可控），跳过
     GTEST_SKIP() << "Windows 上无法通过占满 fd 制造 accept 错误";
 #else
-    // 回归两个 bug：fd 耗尽时 accept_loop 走错误分支退出后——
-    // - 错误分支必须 close acceptor 释放监听端口（否则端口占用到 stop()）
-    // - stop() 必须能正常收尾（网络线程已死，join 立即返回、close 幂等），
-    //   且错误分支已 close 的 acceptor 能被下次 start() 重新 open/bind/listen
-    //   （acceptor 是长命成员，错误退出时已关，重新初始化无残留）
+    // 回归：fd 耗尽时 accept_loop 不能结束。以前它会退出，之后即使 fd 释放，服务器也
+    // 不再接受任何连接，只能重启。现在应等待重试，fd 释放后自动恢复；之后 stop()、
+    // 再次 start() 也要正常
     asio::io_context io;
     asio::ip::tcp::endpoint ep(asio::ip::address_v4::loopback(), 0);
 
@@ -188,46 +186,33 @@ TEST(TestNetworkConnection,ServerCanRestartAfterAcceptError) {
     ASSERT_GE(waitpid(pid, &status, 0), 0);
     ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "子进程 connect 失败";
 
-    // 保持 fd 占满一段确定时间再释放：子进程 connect 返回后、本进程释放 fd
-    // 之前，服务器必须已经执行 accept4（fd 仍满 → EMFILE）。若先释放 fd，
-    // 服务器 accept4 可能成功（不 EMFILE），端口一直监听导致下面的轮询超时
-    // （高频重复实测复现）
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // 保持 fd 占满超过一次重试间隔（200ms）：先触发 accept 失败，再触发重试时创建会话
+    // 失败（io_context 也要分配 fd），两条路径都要覆盖
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
 
     // 正常路径提前释放（异常路径由 ScopedFd 析构兜底），保证后续测试不受影响
     occupied_fds.clear();
 
-    // 轮询等待服务器释放监听端口：错误分支 close acceptor 后端口立即可绑定，
-    // 可绑定 = 网络线程已退出（同时验证错误分支确实 close 了端口）
-    bool port_released = false;
-    for (int i = 0; i < 200; i++) {
-        asio::ip::tcp::acceptor probe(io);
-        probe.open(asio::ip::tcp::v4());
-        probe.set_option(asio::ip::tcp::acceptor::reuse_address(true));
-        std::error_code probe_ec;
-        probe.bind(ep, probe_ec);
-        if (!probe_ec) {
-            port_released = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    ASSERT_TRUE(port_released);
+    // 不重启服务器，新客户端连接 + devlist 请求得到正常回复 = accept 循环活着。
+    // 套上接收超时，循环若已死则测试失败而不是一直挂起
+    auto expect_devlist_reply = [&] {
+        asio::ip::tcp::socket client(io);
+        ASSERT_TRUE(connect_with_retry(client, server.endpoint()));
+        timeval timeout{.tv_sec = 5, .tv_usec = 0};
+        ASSERT_EQ(::setsockopt(client.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+        usbipdcpp::error_code send_ec;
+        asio::write(client, asio::buffer(UsbIpCommand::OpReqDevlist{}.to_bytes()), send_ec);
+        ASSERT_FALSE(send_ec);
+        std::array<std::uint8_t, 4> reply{};
+        ASSERT_EQ(::recv(client.native_handle(), reply.data(), reply.size(), MSG_WAITALL), 4);
+        ASSERT_EQ((reply[0] << 8) | reply[1], USBIP_VERSION);
+        ASSERT_EQ((reply[2] << 8) | reply[3], OP_REP_DEVLIST);
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_devlist_reply());
 
-    // stop→start 后必须恢复正常：此时网络线程已因错误退出，stop() 的 join
-    // 立即返回、close 幂等；acceptor 已被错误分支关闭，start() 重新初始化
     server.stop();
     ASSERT_FALSE(server.start(ep));
-
-    // 新客户端连接 + devlist 请求得到正常回复 = accept 循环活着
-    asio::ip::tcp::socket client2(io);
-    ASSERT_TRUE(connect_with_retry(client2, server.endpoint()));
-    usbipdcpp::error_code send_ec;
-    asio::write(client2, asio::buffer(UsbIpCommand::OpReqDevlist{}.to_bytes()), send_ec);
-    ASSERT_FALSE(send_ec);
-    ASSERT_EQ(usbipdcpp::read_u16(client2), USBIP_VERSION);
-    ASSERT_EQ(usbipdcpp::read_u16(client2), OP_REP_DEVLIST);
-    client2.close();
+    ASSERT_NO_FATAL_FAILURE(expect_devlist_reply());
 
     ASSERT_TRUE(wait_sessions_gone(server));
     server.stop();
@@ -371,4 +356,39 @@ TEST(TestNetworkConnection,ManyQuickConnections) {
 
     ASSERT_TRUE(wait_sessions_gone(server));
     server.stop();
+}
+
+TEST(TestNetworkConnection,ServerCanStopWhileWaitingForFds) {
+#ifdef _WIN32
+    GTEST_SKIP() << "Windows 上无法通过占满 fd 制造 accept 错误";
+#else
+    // fd 占满、accept_loop 正在等待重试时 stop() 必须能返回，且之后可以再次 start()
+    asio::io_context io;
+    asio::ip::tcp::endpoint ep(asio::ip::address_v4::loopback(), 0);
+    usbipdcpp::Server server;
+    ASSERT_FALSE(server.start(ep));
+
+    // 先建好客户端 socket，占满 fd 之后再连接
+    asio::ip::tcp::socket client(io, asio::ip::tcp::v4());
+    std::vector<int> fds;
+    for (int fd = ::open("/dev/null", O_RDONLY); fd >= 0; fd = ::open("/dev/null", O_RDONLY)) {
+        fds.push_back(fd);
+    }
+    std::error_code connect_ec;
+    client.connect(server.endpoint(), connect_ec);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    server.stop();
+    for (int fd: fds) {
+        ::close(fd);
+    }
+    ASSERT_FALSE(connect_ec);
+
+    for (int round = 0; round < 3; round++) {
+        ASSERT_FALSE(server.start(ep));
+        asio::ip::tcp::socket probe(io);
+        ASSERT_TRUE(connect_with_retry(probe, server.endpoint()));
+        probe.close();
+        server.stop();
+    }
+#endif
 }
