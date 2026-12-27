@@ -41,7 +41,10 @@ void bind_server(py::module_ &m) {
         .def(py::init<>())
         .def_readwrite("socket_recv_buffer_size", &usbipdcpp::ServerNetworkConfig::socket_recv_buffer_size)
         .def_readwrite("socket_send_buffer_size", &usbipdcpp::ServerNetworkConfig::socket_send_buffer_size)
-        .def_readwrite("tcp_no_delay", &usbipdcpp::ServerNetworkConfig::tcp_no_delay);
+        .def_readwrite("tcp_no_delay", &usbipdcpp::ServerNetworkConfig::tcp_no_delay)
+        .def_readwrite("tcp_keepalive_idle", &usbipdcpp::ServerNetworkConfig::tcp_keepalive_idle)
+        .def_readwrite("tcp_keepalive_interval", &usbipdcpp::ServerNetworkConfig::tcp_keepalive_interval)
+        .def_readwrite("tcp_keepalive_count", &usbipdcpp::ServerNetworkConfig::tcp_keepalive_count);
 
     // DeviceReleaseReason（on_device_released 的入参）
     py::enum_<usbipdcpp::DeviceReleaseReason>(m, "DeviceReleaseReason")

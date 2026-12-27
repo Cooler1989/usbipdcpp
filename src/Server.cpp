@@ -18,6 +18,41 @@
 #include "usbipdcpp/DeviceHandler/DeviceHandler.h"
 #include "usbipdcpp/Session.h"
 
+namespace {
+
+/**
+ * @brief 打开 TCP keepalive，让消失的客户端（断电、断网）不会永久占用设备
+ * @param socket 已接受的连接
+ * @param config 网络配置（探测参数）
+ * @param ec 第一个设置失败的选项的错误
+ */
+void enable_keepalive(asio::ip::tcp::socket &socket, const usbipdcpp::ServerNetworkConfig &config,
+                      std::error_code &ec) {
+    socket.set_option(asio::socket_base::keep_alive(true), ec);
+    [[maybe_unused]] auto set_tcp_option = [&]<int Name>(int value) {
+        if (!ec) {
+            socket.set_option(asio::detail::socket_option::integer<IPPROTO_TCP, Name>(value), ec);
+        }
+    };
+#if defined(TCP_KEEPIDLE)
+    set_tcp_option.operator()<TCP_KEEPIDLE>(config.tcp_keepalive_idle);
+#elif defined(__APPLE__) && defined(TCP_KEEPALIVE)
+    // macOS 用 TCP_KEEPALIVE 表示空闲秒数（lwIP 的同名选项单位是毫秒，但它有 TCP_KEEPIDLE）
+    set_tcp_option.operator()<TCP_KEEPALIVE>(config.tcp_keepalive_idle);
+#endif
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    set_tcp_option.operator()<TCP_KEEPINTVL>(config.tcp_keepalive_interval);
+    set_tcp_option.operator()<TCP_KEEPCNT>(config.tcp_keepalive_count);
+#endif
+#if defined(__linux__) && defined(TCP_USER_TIMEOUT)
+    // Linux 在有未确认数据时不发 keepalive 探测，只按重传超时（默认 15 分钟以上）断开
+    set_tcp_option.operator()<TCP_USER_TIMEOUT>(
+            (config.tcp_keepalive_idle + config.tcp_keepalive_interval * config.tcp_keepalive_count) * 1000);
+#endif
+}
+
+} // anonymous namespace
+
 usbipdcpp::Server::Server(const ServerNetworkConfig &network_config) :
     network_config(std::move(network_config)) {
 }
@@ -545,6 +580,12 @@ asio::awaitable<void> usbipdcpp::Server::accept_loop() {
                 session->socket.set_option(asio::ip::tcp::no_delay(true), socket_opt_ec);
                 if (socket_opt_ec) {
                     SPDLOG_WARN("Failed to set TCP no_delay: {}", socket_opt_ec.message());
+                }
+            }
+            if (network_config.tcp_keepalive_idle > 0) {
+                enable_keepalive(session->socket, network_config, socket_opt_ec);
+                if (socket_opt_ec) {
+                    SPDLOG_WARN("Failed to enable TCP keepalive: {}", socket_opt_ec.message());
                 }
             }
 

@@ -43,6 +43,14 @@ struct ServerNetworkConfig {
     std::size_t socket_send_buffer_size = 128 * 1024;
     /// 是否禁用 Nagle 算法（减少小包延迟）
     bool tcp_no_delay = true;
+    /// TCP keepalive：连接空闲多少秒后开始探测对端，0 表示不启用。客户端断电、断网时
+    /// 不会发 FIN/RST，不探测的话会话永远不结束，设备一直被占用。对端无应答时约
+    /// idle + interval * count 秒后断开连接、释放设备（默认 30 秒）
+    int tcp_keepalive_idle = 15;
+    /// 两次探测之间的间隔（秒）
+    int tcp_keepalive_interval = 5;
+    /// 连续多少次探测无应答就断开
+    int tcp_keepalive_count = 3;
 };
 
 /**
