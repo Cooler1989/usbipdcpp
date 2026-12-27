@@ -1,5 +1,6 @@
 #include "usbipdcpp/Server.h"
 
+#include <cerrno>
 #include <optional>
 #include <thread>
 #include <chrono>
@@ -49,6 +50,22 @@ void enable_keepalive(asio::ip::tcp::socket &socket, const usbipdcpp::ServerNetw
     set_tcp_option.operator()<TCP_USER_TIMEOUT>(
             (config.tcp_keepalive_idle + config.tcp_keepalive_interval * config.tcp_keepalive_count) * 1000);
 #endif
+}
+
+/**
+ * @brief 判断错误是否为暂时的资源耗尽（fd / 内存 / 缓冲区），等其他连接关闭后即可恢复
+ * @param ec 创建会话或 accept 得到的错误
+ * @return 可以稍后重试时返回 true
+ */
+bool is_resource_exhausted(const std::error_code &ec) {
+    // 不能与 std::errc 比较：asio 用自己的错误类别，不映射这些错误码
+    return ec == asio::error::no_descriptors || ec == asio::error::no_buffer_space ||
+           ec == asio::error::no_memory
+#ifndef _WIN32
+           // 系统级 fd 耗尽，asio 没有对应的枚举；lwIP 的 socket 占满时报的就是它
+           || ec == std::error_code(ENFILE, asio::error::get_system_category())
+#endif
+            ;
 }
 
 } // anonymous namespace
@@ -211,6 +228,9 @@ void usbipdcpp::Server::stop() {
     // 网络线程已退出，此处关闭 acceptor 无并发，安全。
     asio::error_code ignore_ec;
     acceptor.close(ignore_ec);
+    // 协程也可能正在等待重试接受：同样取消，让下面的 poll() 把它收尾，
+    // 否则它会留到下一次 start() 与新的接受协程并存
+    accept_retry_timer.cancel();
     actual_endpoint = {};  // 端口已失效，endpoint() 返回空（未监听语义）
 
     // 让残留的接受协程在 stop() 内结束：close 会取消挂起的异步 accept 并投递
@@ -493,6 +513,12 @@ void usbipdcpp::Server::set_connection_filter(std::function<bool(const asio::ip:
     connection_filter = std::move(filter);
 }
 
+asio::awaitable<void> usbipdcpp::Server::wait_accept_retry() {
+    asio::error_code ignored;
+    accept_retry_timer.expires_after(std::chrono::milliseconds(200));
+    co_await accept_retry_timer.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
+}
+
 asio::awaitable<void> usbipdcpp::Server::accept_loop() {
     try {
         while (true) {
@@ -504,7 +530,22 @@ asio::awaitable<void> usbipdcpp::Server::accept_loop() {
             // 接受进会话的 socket。id 原子分配单调递增（永不重复），会话收尾/析构
             // 时直接调 server 的方法移除自身并通知回收完成
             uint64_t id = next_session_id.fetch_add(1);
-            auto session = std::make_shared<Session>(*this, id);
+            // 创建会话就要占用 fd（io_context 的唤醒管道，嵌入式平台上是两个 socket），
+            // 占满时抛 system_error。不能让它结束接受循环：端口还在监听但再也没有人
+            // accept，服务器要重启才能恢复。等其他连接释放资源后重试。不挑错误码：
+            // lwIP 连接表占满时报的是 ECONNABORTED，而不是 fd 耗尽
+            std::shared_ptr<Session> session;
+            asio::error_code create_ec;
+            try {
+                session = std::make_shared<Session>(*this, id);
+            } catch (const std::system_error &e) {
+                create_ec = e.code();
+            }
+            if (create_ec) {
+                SPDLOG_WARN("创建会话失败，暂停接受新连接：{}", create_ec.message());
+                co_await wait_accept_retry();
+                continue;
+            }
             // 创建即计入存活：会话可能从未接受连接（协程被取消），但其析构回调
             // 同样递减，stop() 的"等待归零"语义覆盖所有已创建会话
             active_sessions.fetch_add(1);
@@ -522,7 +563,7 @@ asio::awaitable<void> usbipdcpp::Server::accept_loop() {
             if (ec) {
                 // 瞬态错误（对端在 accept 前重置/中止连接）在连接频繁建立断开的
                 // 高并发下很常见，直接退出会让服务端静默停止 accept，必须继续循环。
-                // 致命错误（如 EMFILE 资源耗尽、acceptor 被取消/关闭）时同线程
+                // 致命错误（如 acceptor 被取消/关闭）时同线程
                 // close 立即释放监听端口后退出：不关端口会一直占用到 stop()，
                 // 无法再次 start()（回归测试验证此行为）；stop() 的 close 是幂等
                 // 兜底。acceptor 唯一操作者是本协程（网络线程），同线程 close 安全
@@ -536,6 +577,13 @@ asio::awaitable<void> usbipdcpp::Server::accept_loop() {
                     // 退出后服务端静默停止接受连接（macOS CI 实测
                     // DisconnectRightAfterDevlistRequest 等测试在此处死亡）
                     ec == asio::error::invalid_argument) {
+                    continue;
+                }
+                // fd 等资源耗尽是暂时的：先释放本会话占用的 fd，等一会儿再接受
+                if (is_resource_exhausted(ec)) {
+                    SPDLOG_WARN("资源不足，暂停接受新连接：{}", ec.message());
+                    session.reset();
+                    co_await wait_accept_retry();
                     continue;
                 }
                 // 与 stop() 的 cancel 持同一把锁：本线程 close 的同时 stop()

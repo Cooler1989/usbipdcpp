@@ -17,6 +17,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/steady_timer.hpp>
 
 #include "usbipdcpp/Device.h"
 
@@ -381,6 +382,11 @@ protected:
     asio::awaitable<void> accept_loop();
 
     /**
+     * @brief fd 等资源耗尽时，accept_loop 用它等一小段时间再重试
+     */
+    asio::awaitable<void> wait_accept_retry();
+
+    /**
      * @brief 判断设备是否正在被使用（在 using_devices 中）
      * @param busid 设备 busid
      * @return true 正在使用中（已被某个会话导入）
@@ -459,10 +465,13 @@ protected:
     // - async_accept：网络线程协程，唯一操作者
     // - cancel（stop()）：主线程，在 acceptor_mutex_ 下调用（async_accept 是
     //   asio 支持跨线程取消的异步操作，cancel() 是其官方取消接口）
-    // - close：stop() 主线程（join 之后）与 accept_loop 错误分支（EMFILE 等
-    //   致命错误）都在 acceptor_mutex_ 下调用——错误分支的 close 与 stop()
+    // - close：stop() 主线程（join 之后）与 accept_loop 错误分支（致命
+    //   错误）都在 acceptor_mutex_ 下调用——错误分支的 close 与 stop()
     //   的 cancel 可能并发，同一把锁互斥
     asio::ip::tcp::acceptor acceptor{asio_io_context};
+    // fd 等资源耗尽时 accept_loop 用它等待重试。只在网络线程使用，stop() 在 join
+    // 网络线程之后取消
+    asio::steady_timer accept_retry_timer{asio_io_context};
     // 保护 acceptor 的取消操作（stop() 在锁内 cancel 挂起的异步 accept）。
     // 协程的注册发生在 co_await 求值（await_suspend）时，无法持锁，
     // 取消的可靠性由 stop() 的 io_context_.stop() 兜底（run() 立即返回）。
